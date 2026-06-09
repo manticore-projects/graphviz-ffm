@@ -1,0 +1,5 @@
+.gradle/
+build/
+native/.build/
+# The bundled native artifact is built per-platform, not committed.
+src/main/resources/native/**/libgraphvizjni.*

@@ -1,0 +1,55 @@
+name: Publish to Maven Central
+
+# Publishes to the Sonatype Central Portal when a GitHub Release is published,
+# or manually via the Actions tab. The release tag (e.g. v0.2.0) becomes the
+# artifact version.
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   MAVEN_CENTRAL_USERNAME       Central Portal user token name
+#   MAVEN_CENTRAL_PASSWORD       Central Portal user token password
+#   SIGNING_KEY                  ASCII-armored GPG private key (full block)
+#   SIGNING_KEY_PASSWORD         passphrase for that key
+#
+# Note: this publishes the Java artifact only. It does not build/bundle the
+# per-platform native library — consumers fall back to a system Graphviz, or
+# build libgraphvizjni themselves (see README). Bundling natives would be a
+# separate matrix build that runs `buildNativeLibrary` per OS.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Publish and release
+        # On a release, use the tag as the version (stripping a leading "v").
+        # On manual dispatch, fall back to the version in build.gradle.
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            ./gradlew publishAndReleaseToMavenCentral -Pversion="${GITHUB_REF_NAME#v}" --no-daemon --stacktrace
+          else
+            ./gradlew publishAndReleaseToMavenCentral --no-daemon --stacktrace
+          fi
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}

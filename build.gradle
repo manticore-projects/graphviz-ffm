@@ -1,0 +1,107 @@
+plugins {
+    id 'java-library'
+    id 'com.vanniktech.maven.publish' version '0.36.0'
+}
+
+group = 'com.manticore-projects.tools'
+version = '0.1.0'
+description = 'Minimal Java FFM (Panama) wrapper over Graphviz libgvc for SVG/PNG/PDF rendering'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+// FFM downcalls and SymbolLookup.libraryLookup are restricted operations.
+// Without this they warn on JDK 25 and will hard-fail in a later release.
+def nativeAccessArgs = ['--enable-native-access=ALL-UNNAMED']
+
+tasks.withType(JavaExec).configureEach {
+    jvmArgs nativeAccessArgs
+}
+
+test {
+    useJUnitPlatform()
+    jvmArgs nativeAccessArgs
+    // Forward an explicit native library path to the test JVM if set, e.g.
+    //   ./gradlew test -Pgraphviz.library=/abs/libgraphvizjni.so
+    ['graphviz.library', 'graphviz.libgvc', 'graphviz.libcgraph', 'graphviz.native.dir'].each { k ->
+        if (project.hasProperty(k)) {
+            systemProperty k, project.property(k)
+        }
+    }
+}
+
+jar {
+    manifest {
+        attributes(
+                'Implementation-Title': project.name,
+                'Implementation-Version': project.version,
+                // Lets downstream apps run without an explicit --enable-native-access flag.
+                'Enable-Native-Access': 'ALL-UNNAMED'
+        )
+    }
+}
+
+// Opt-in: build the bundled self-contained native library into
+// src/main/resources/native/<os>-<arch> so the jar packages it.
+// Requires a C toolchain and the Cairo/Pango deps (see native/build-libgraphvizjni.sh).
+tasks.register('buildNativeLibrary', Exec) {
+    group = 'native'
+    description = 'Builds libgraphvizjni and copies it into src/main/resources/native/<os>-<arch>'
+    workingDir = projectDir
+    commandLine 'bash', 'native/build-libgraphvizjni.sh'
+}
+
+// --- Publishing to Maven Central via the Sonatype Central Portal -------------
+// Credentials and the signing key are supplied as Gradle properties / env vars
+// (no secrets in this file):
+//   ORG_GRADLE_PROJECT_mavenCentralUsername      Central Portal user token
+//   ORG_GRADLE_PROJECT_mavenCentralPassword      Central Portal token password
+//   ORG_GRADLE_PROJECT_signingInMemoryKey        ASCII-armored GPG private key
+//   ORG_GRADLE_PROJECT_signingInMemoryKeyPassword
+// Local release:   ./gradlew publishAndReleaseToMavenCentral
+// CI uploads the deployment and auto-releases it once validated.
+mavenPublishing {
+    publishToMavenCentral()
+    signAllPublications()
+
+    coordinates(group.toString(), 'graphviz-ffm', version.toString())
+
+    pom {
+        name = 'graphviz-ffm'
+        description = project.description
+        inceptionYear = '2026'
+        url = 'https://github.com/manticore-projects/graphviz-ffm'
+        licenses {
+            license {
+                name = 'The Apache License, Version 2.0'
+                url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+                distribution = 'repo'
+            }
+        }
+        developers {
+            developer {
+                id = 'manticore-projects'
+                name = 'Manticore Projects'
+                url = 'https://github.com/manticore-projects'
+            }
+        }
+        scm {
+            url = 'https://github.com/manticore-projects/graphviz-ffm'
+            connection = 'scm:git:git://github.com/manticore-projects/graphviz-ffm.git'
+            developerConnection = 'scm:git:ssh://git@github.com/manticore-projects/graphviz-ffm.git'
+        }
+    }
+}
