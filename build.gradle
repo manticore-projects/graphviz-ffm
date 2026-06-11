@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'com.manticore-projects.tools'
-version = '0.1.0'
+version = '0.2.0'
 description = 'Minimal Java FFM (Panama) wrapper over Graphviz libgvc for SVG/PNG/PDF rendering'
 
 java {
@@ -18,7 +18,22 @@ repositories {
 }
 
 dependencies {
-    testImplementation platform('org.junit:junit-bom:5.11.4')
+    // Optional: jSVG (MIT, no transitive deps) powers RasterRenderer's in-JVM
+    // SVG->PNG path. compileOnly keeps it OUT of the published POM, so SVG-only
+    // consumers stay dependency-free; raster users add it themselves:
+    //   implementation 'com.github.weisj:jsvg:2.0.1'
+    compileOnly 'com.github.weisj:jsvg:+'
+
+    // Optional: jSVG + Apache PDFBox (Apache-2.0, pulled in transitively) power
+    // PdfRenderer's in-JVM SVG->vector-PDF path, used as the `pdf` fallback when
+    // the native library has no Cairo/Pango plugin. PDF users add:
+    //   implementation 'de.rototor.pdfbox:graphics2d:3.0.5'
+    compileOnly 'de.rototor.pdfbox:graphics2d:+'
+
+    testImplementation 'com.github.weisj:jsvg:+'
+    testImplementation 'de.rototor.pdfbox:graphics2d:+'
+
+    testImplementation platform('org.junit:junit-bom:+')
     testImplementation 'org.junit.jupiter:junit-jupiter'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }

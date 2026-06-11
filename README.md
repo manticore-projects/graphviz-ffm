@@ -23,7 +23,7 @@ present the binding falls back to a system Graphviz install.
 - **Two ways to build a graph** — a fluent DOT-text builder (`DotGraph`) or a native in-memory builder (`NativeGraph`, via cgraph) that skips parsing.
 - **Styling friendly** — full attribute control, clusters, and HTML-like labels.
 - **Self-contained** — bundle one static `.so` in the JAR, or fall back to system Graphviz.
-- **No runtime dependencies** beyond the JDK.
+- **No *required* runtime dependencies** beyond the JDK — the optional `jsvg` (MIT, ~350 KB, no transitive deps) adds in-JVM PNG rasterization when you want it.
 
 ## Why graphviz-ffm? Comparison with other Java options
 
@@ -38,7 +38,7 @@ directly through the JDK's Foreign Function & Memory API.
 | Extra runtime deps | None (just the JDK) | viz.js bundle + J2V8 natives or `org.graalvm.js`, plus SLF4J + a logging impl | None in Java, but Graphviz must be on `PATH` |
 | Native artifacts | One `libgraphvizjni` (bundled or system) | Per-platform J2V8 `.so`/`.dll`/`.dylib` (unless on GraalJS) | A system Graphviz install |
 | Per-render cost | Native function call; reuse one context to amortize setup | JS engine warm-up + Emscripten overhead | Process fork/exec + I/O every time |
-| Output formats | Everything your `libgvc` supports (svg/png/pdf/…), Cairo/Pango fonts | SVG natively; raster formats by rasterizing the SVG in the JVM | Everything the installed Graphviz supports |
+| Output formats | svg/ps/json/xdot natively; png + vector pdf via optional jSVG/PDFBox (pure Java), or a Cairo/Pango build | SVG natively; raster formats by rasterizing the SVG in the JVM | Everything the installed Graphviz supports |
 | Build graph in memory | Yes — `NativeGraph` via cgraph, no DOT parsing | DOT / model only | DOT text only |
 | `java.awt` required | No (headless / server-friendly) | Yes (so it does not run on Android) | No |
 | JDK | 22+ (FFM) | 8+ | 8+ |
@@ -52,11 +52,6 @@ directly through the JDK's Foreign Function & Memory API.
 - **Faster in the hot path.** Native layout with no JS warm-up or Emscripten overhead; construct the `Graphviz` context once and reuse it across many renders on a thread.
 - **Skip DOT entirely when you want.** `NativeGraph` builds the graph straight through cgraph, avoiding DOT serialisation and re-parsing for high-volume generation.
 
-It is **not** the right tool everywhere: it needs **JDK 22+** and a native
-`libgvc` for your platform (bundled or installed), and a `Graphviz` context is
-not thread-safe. If you must run on an old JDK, on Android, or on an exotic
-platform with no Graphviz build, the viz.js route trades performance and
-fidelity for that portability.
 
 ## Requirements
 
@@ -69,7 +64,7 @@ Gradle:
 
 ```groovy
 dependencies {
-    implementation 'com.manticore-projects.tools:graphviz-ffm:0.1.0'
+    implementation 'com.manticore-projects.tools:graphviz-ffm:0.2.0'
 }
 ```
 
@@ -79,7 +74,7 @@ Maven:
 <dependency>
     <groupId>com.manticore-projects.tools</groupId>
     <artifactId>graphviz-ffm</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
 </dependency>
 ```
 
@@ -158,6 +153,52 @@ try (Graphviz gv = new Graphviz();
 Use `DotGraph` when you want portable DOT text (logging, caching, debugging);
 use `NativeGraph` when the graph only ever feeds the renderer.
 
+## Raster output (PNG) without native dependencies
+
+Graphviz can only produce PNG natively through its Cairo/Pango plugin, which
+drags in the entire GLib/HarfBuzz/fontconfig/FreeType stack and makes a
+self-contained native build painful. So `graphviz-ffm` produces raster formats a
+lighter way: the normal raster methods render `svg` (the dependency-free `core`
+plugin) and rasterize it in-JVM with
+[jSVG](https://github.com/weisJ/jsvg) — a small, MIT-licensed, dependency-free
+Java2D renderer. **The API is unchanged** — `renderPng(...)`,
+`render(..., "png")`, `"jpg"`, `"gif"`, `"bmp"` all keep working against the lean
+SVG-only native library.
+
+jSVG is an **optional** dependency; add it when you want raster:
+
+```groovy
+implementation 'com.github.weisj:jsvg:2.0.1'
+```
+
+```java
+try (Graphviz gv = new Graphviz()) {
+    byte[] png = gv.renderPng("digraph { a -> b -> c }");   // SVG -> jSVG, transparently
+}
+```
+
+You can also rasterize an SVG yourself via `RasterRenderer.toImage(svg, scale)` /
+`toRaster(svg, "png", scale)`, e.g. to get a `BufferedImage` for Swing. Tune the
+oversampling with `gv.setRasterScale(2.0)` (the default). If you skip raster
+formats entirely, nothing references jSVG and the library stays dependency-free.
+
+Notes: vector/text formats (`svg`, `ps`, `dot`, `json`, `xdot`, ...) always go
+straight to the native renderer. **PDF** works without a Cairo/Pango build too,
+via an optional jSVG + Apache PDFBox backend that draws the SVG as a vector PDF;
+`renderPdf` prefers a native pdf device when the library has one and otherwise
+falls back to this path. Enable it with:
+
+```groovy
+implementation 'de.rototor.pdfbox:graphics2d:3.0.5'   // brings Apache PDFBox 3.0.x
+```
+
+PDF text from the fallback is drawn as vector shapes (crisp but not selectable);
+for selectable text and embedded fonts, build the native Cairo/Pango plugin —
+`renderPdf` uses it automatically when present. Set `-Dgraphviz.raster.native=true`
+or `-Dgraphviz.pdf.native=true` to force the native renderer for png or pdf when
+you have built one. For best text fidelity install the diagram's font — without
+Pango, Graphviz sizes text from built-in metric estimates.
+
 ## How the native library is resolved
 
 `NativeLibraryLoader` resolves, in order:
@@ -180,12 +221,49 @@ GRAPHVIZ_VERSION=12.2.1 ./gradlew buildNativeLibrary   # or run native/build-lib
 ./gradlew jar                                          # jar now contains the .so
 ```
 
-`buildNativeLibrary` statically links gvc/cgraph/cdt/pathplan/xdot + the `core`
-and Cairo/Pango plugins (registered via `native/gv_builtins.c`) and libltdl into
-one `libgraphvizjni.so`. SVG needs no external deps; PNG/PDF pull in the
-Cairo/Pango stack — easiest to build statically on musl (Alpine/Alpaquita). The
-build verifies the result with `ldd -r` and refuses to emit a library with
-unresolved symbols.
+`buildNativeLibrary` statically links gvc/cgraph/cdt/pathplan/xdot, the `core`
+and `dot_layout` plugins (registered via `native/gv_builtins.c`) and libltdl into
+one `libgraphvizjni.so`. By default it builds **SVG-only**: the result links
+against just libc, libm, libz (compressed SVG) and libexpat (Graphviz's
+HTML-label lexer) — all tiny and present on essentially every Linux, so it loads
+on a minimal box (`apk add expat zlib` on an ultra-minimal target). Pass
+`WITH_PANGO=1` to also build the Cairo/Pango plugin for native png/pdf, which
+pulls in the full GLib/HarfBuzz/fontconfig stack — easiest to link statically on
+musl (Alpine/Alpaquita). The build verifies the result with `ldd -r` and refuses
+to emit a library with unresolved symbols.
+
+## Runtime dependencies
+
+**Default (lean) build — what the bundled `libgraphvizjni.so` actually needs.**
+With the SVG-only native build (the default, `WITH_PANGO=0`), the only shared
+libraries the `.so` links against are these, all tiny and present on essentially
+every Linux:
+
+| Library | Why it's needed |
+|---|---|
+| `libc`, `ld-linux` | C runtime + dynamic loader |
+| `libm` | math (layout) |
+| `libz` | compressed SVG (`svgz`) |
+| `libexpat` | Graphviz' HTML-like label parser (`htmllex`) |
+
+`ldd libgraphvizjni.so` should show nothing beyond those. On a normal distro they
+are already installed; on an ultra-minimal musl base (e.g. Alpaquita/Alpine):
+`apk add expat zlib`. **No** Cairo, Pango, GLib, HarfBuzz, fontconfig, FreeType,
+pixman or X11 are required.
+
+**Optional Java libraries — only for the formats that use them:**
+
+- `com.github.weisj:jsvg` — required for raster formats (`png`, `jpg`, `gif`, `bmp`) and as the `pdf` rasterizer.
+- `de.rototor.pdfbox:graphics2d` (brings Apache PDFBox) — required only for `pdf` without a native Cairo/Pango build.
+
+Pure `svg`/`ps`/`dot`/`json`/`xdot` use need neither; the published artifact has
+no required dependencies beyond the JDK.
+
+**`WITH_PANGO=1` build — only if you want *native* png/pdf.** This additionally
+links the Cairo/Pango stack (`libcairo`, `libpango*`, `libharfbuzz`, `libglib`,
+`libgobject`, `libfontconfig`, `libfreetype`, `libpixman`, and their transitive
+deps). Avoid it unless you specifically need native raster/PDF — the jSVG/PDFBox
+path above covers both without any of these.
 
 ## Building from source
 

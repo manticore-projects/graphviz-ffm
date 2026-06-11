@@ -3,41 +3,49 @@
 # build-libgraphvizjni.sh
 # -----------------------
 # Produces a single self-contained shared object, libgraphvizjni.so, that
-# statically links Graphviz (gvc, cgraph, cdt, pathplan, xdot) together with
-# the core + dot/neato layout + Cairo/Pango plugins and their third-party
-# dependencies. The result is dropped into:
+# statically links Graphviz (gvc, cgraph, cdt, pathplan, xdot) together with the
+# core + dot layout plugins. The result is dropped into:
 #
 #     src/main/resources/native/<os>-<arch>/libgraphvizjni.so
 #
 # so the Gradle jar bundles it and NativeLibraryLoader extracts+loads it.
 #
-# WHY THIS IS THE WORK: SVG comes free from the `core` plugin (no external
-# deps), but PNG and PDF both render through Cairo/Pango, which drags in
-# glib, harfbuzz, fontconfig, freetype, pixman, libpng and zlib. The cost of
-# this script is almost entirely getting STATIC (.a) builds of those.
-#
-#   * On glibc (Arch, Ubuntu) static .a's for the Cairo/Pango/GLib stack are
-#     usually NOT packaged — expect to build them yourself (slow, fiddly).
-#   * On musl (your Alpaquita/Alpine prod box) it is dramatically easier:
-#         apk add graphviz-dev cairo-static pango-dev glib-static \
-#                 fontconfig-static freetype-static pixman-static \
-#                 harfbuzz-static libpng-static zlib-static expat-static \
-#                 fribidi-static pcre2-dev
-#     ...then point pkg-config at them. Prefer building this on Alpaquita.
+# DEPENDENCIES — this is the whole point:
+#   * Default (WITH_PANGO=0): SVG / PS / JSON / xdot only, via the `core`
+#     plugin. The .so links against only libc, libm, libz (compressed svg) and
+#     libexpat (the HTML-like-label lexer) — all tiny and present on essentially
+#     every Linux, so it is effectively self-contained and loads on a minimal
+#     glibc box. `ldd -r` shows just those plus the loader. RECOMMENDED BUILD.
+#     (On an ultra-minimal target without expat/zlib: `apk add expat zlib`.)
+#   * WITH_PANGO=1 adds the Cairo/Pango plugin for png/pdf. That pulls in glib,
+#     harfbuzz(+gobject), fontconfig, freetype, pixman, libthai, libdatrie,
+#     pcre2, libpng, zlib and (via gio) libsystemd. To get a SELF-CONTAINED .so
+#     you need STATIC (.a) builds of all of them, which glibc distros (Arch,
+#     Ubuntu) do not package — so the link silently falls back to the shared
+#     libraries and you get exactly the "X => not found" chain you were trying
+#     to avoid. If you need raster output, prefer ONE of:
+#       (a) keep WITH_PANGO=0 and rasterize the SVG in Java with Batik, or
+#       (b) build this on musl (Alpaquita/Alpine) with the *-static packages, or
+#       (c) just `apk add pango cairo` on the target appliance and accept the
+#           dynamic deps (they're then present at runtime).
 #
 # Usage:
-#   GRAPHVIZ_VERSION=12.2.1 ./native/build-libgraphvizjni.sh
+#   GRAPHVIZ_VERSION=12.2.1 ./native/build-libgraphvizjni.sh           # SVG-only (lean)
+#   WITH_PANGO=1 GRAPHVIZ_VERSION=12.2.1 ./native/build-libgraphvizjni.sh   # + png/pdf
+#
+# NOTE: configure results are cached (config.status). After changing WITH_PANGO
+# you must wipe the build dir:  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/graphviz-ffm/build"
 #
 set -euo pipefail
 
 GRAPHVIZ_VERSION="${GRAPHVIZ_VERSION:-12.2.1}"
+WITH_PANGO="${WITH_PANGO:-0}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$HERE/.." && pwd)"
+
 # Autotools `configure` eval's the source/build path unquoted, so any '(', ')'
-# or space in it (e.g. a "graphviz-ffm(2)" download folder) is a fatal syntax
-# error. Build in a sanitized directory OUTSIDE the project, regardless of where
-# the project lives; only the finished .so is copied back (cc/cp handle parens
-# fine — they don't shell-eval their args).
+# or space in it is a fatal syntax error. Build in a sanitized dir OUTSIDE the
+# project; only the finished .so is copied back.
 DEFAULT_WORK="${XDG_CACHE_HOME:-$HOME/.cache}/graphviz-ffm/build"
 WORK="${WORK:-$DEFAULT_WORK}"
 case "$WORK" in
@@ -73,12 +81,14 @@ if [ ! -d "$SRC" ]; then
   tar -C "$WORK" -xf "$WORK/graphviz.tar.xz"
 fi
 
+if [ "$WITH_PANGO" = "1" ]; then PANGO_CFG="--with-pangocairo=yes"; else PANGO_CFG="--without-pangocairo"; fi
+
 cd "$SRC"
 if [ ! -f config.status ]; then
   ./configure \
     --enable-static --enable-shared=no \
     --with-pic CFLAGS="-fPIC -O2" CXXFLAGS="-fPIC -O2" \
-    --with-pangocairo=yes \
+    $PANGO_CFG \
     --without-x --disable-tcl --disable-php --disable-perl \
     --disable-python --disable-ruby --disable-r --disable-java \
     --without-gdk --without-gtk --without-poppler --without-rsvg \
@@ -86,43 +96,38 @@ if [ ! -f config.status ]; then
 fi
 make -j"$(nproc 2>/dev/null || echo 4)"
 
-# --- link the single shared object ------------------------------------------
-# Whole-archive the plugin libs so their gvplugin_*_LTX_library symbols (taken
-# by address in gv_builtins.c) and all renderers/codegens survive the link.
-echo ">> compiling gv_builtins.c"
-# Copy the source into the sanitized work dir so the compile never depends on
-# the project path (which may contain parens/spaces) either.
+# --- compile the plugin table -----------------------------------------------
+echo ">> compiling gv_builtins.c (WITH_PANGO=$WITH_PANGO)"
 cp "$HERE/gv_builtins.c" "$WORK/gv_builtins.c"
-cc -fPIC -O2 -I"$SRC/lib" -I"$SRC" -c "$WORK/gv_builtins.c" -o "$WORK/gv_builtins.o"
+PANGO_DEF=""; [ "$WITH_PANGO" = "1" ] && PANGO_DEF="-DWITH_PANGO"
+cc -fPIC -O2 $PANGO_DEF -I"$SRC/lib" -I"$SRC" -c "$WORK/gv_builtins.c" -o "$WORK/gv_builtins.o"
 
 L="$SRC"
-# lib/util is a convenience archive (gv_fopen and friends) that gvc/cgraph
-# reference; it must be on the link line. The graphviz archives reference each
-# other circularly, so wrap them in --start-group/--end-group rather than
-# fighting flat ordering.
 UTIL="$L/lib/util/.libs/libutil_C.a"
-
-# libltdl provides lt_dlopen/lt_dlinit/lt_dlsym/lt_dlerror. Graphviz keeps ltdl
-# enabled and resolves the statically-linked plugins through ltdl's preloaded-
-# symbol table (lt_preloaded_symbols in gv_builtins.c) without touching disk, so
-# link graphviz's in-tree static libltdl to satisfy those symbols.
 LTDL="$(find "$L/libltdl" -name 'libltdl*.a' 2>/dev/null | head -n1)"
 if [ -z "$LTDL" ]; then
     echo "ERROR: in-tree libltdl static archive not found under $L/libltdl" >&2
     exit 1
 fi
 
+# Plugin archives to whole-archive in (so their *_LTX_library symbols survive).
+PLUGIN_ARCHIVES=(
+  "$L/plugin/dot_layout/.libs/libgvplugin_dot_layout_C.a"
+  "$L/plugin/core/.libs/libgvplugin_core_C.a"
+)
+EXTERNAL_LIBS=""
+if [ "$WITH_PANGO" = "1" ]; then
+  PLUGIN_ARCHIVES+=( "$L/plugin/pango/.libs/libgvplugin_pango_C.a" )
+  # Prefer static; falls back to shared if the .a's aren't installed (glibc).
+  EXTERNAL_LIBS="$(pkg-config --static --libs pangocairo cairo pango fontconfig freetype2 harfbuzz libpng zlib)"
+fi
+
 echo ">> linking $OUT"
-# -Wl,--no-undefined makes unresolved symbols a link-time error instead of a
-# silent .so that fails at dlopen. The neato plugin is omitted (it needs GTS +
-# VPSC + libstdc++); dot/core/pango cover SVG/PNG/PDF.
-cc -shared -fPIC -Wl,--no-undefined -o "$OUT" \
+# -Wl,--no-undefined: unresolved symbols become a link error, not a .so that
+# dies at dlopen.  -Wl,--as-needed: drop any DT_NEEDED we don't actually call.
+cc -shared -fPIC -Wl,--no-undefined -Wl,--as-needed -o "$OUT" \
   "$WORK/gv_builtins.o" \
-  -Wl,--whole-archive \
-    "$L/plugin/dot_layout/.libs/libgvplugin_dot_layout_C.a" \
-    "$L/plugin/core/.libs/libgvplugin_core_C.a" \
-    "$L/plugin/pango/.libs/libgvplugin_pango_C.a" \
-  -Wl,--no-whole-archive \
+  -Wl,--whole-archive "${PLUGIN_ARCHIVES[@]}" -Wl,--no-whole-archive \
   -Wl,--start-group \
     "$L/lib/gvc/.libs/libgvc_C.a" \
     "$L/lib/cgraph/.libs/libcgraph_C.a" \
@@ -132,23 +137,22 @@ cc -shared -fPIC -Wl,--no-undefined -o "$OUT" \
     "$UTIL" \
     "$LTDL" \
   -Wl,--end-group \
-  $(pkg-config --static --libs pangocairo cairo pango fontconfig freetype2 harfbuzz libpng zlib) \
-  -lm -lpthread $([ "$OS" = linux ] && echo -ldl)
+  $EXTERNAL_LIBS \
+  -lm -lz -lexpat -lpthread $([ "$OS" = linux ] && echo -ldl)
 
 echo ">> verifying $OUT"
 file "$OUT" 2>/dev/null || true
 if [ "$OS" = linux ] && command -v ldd >/dev/null 2>&1; then
-    # -r relocates data + function symbols, so this catches anything the link
-    # left unresolved (which -shared does not error on) and any missing
-    # dynamic dependency, instead of waiting for dlopen to fail at runtime.
     missing="$(ldd -r "$OUT" 2>&1 | grep -E 'undefined symbol|not found' || true)"
     if [ -n "$missing" ]; then
         echo "ERROR: libgraphvizjni.so has unresolved symbols / missing libraries:" >&2
         echo "$missing" >&2
-        rm -f "$OUT"   # don't leave a broken artifact in the resources dir
+        rm -f "$OUT"
         exit 1
     fi
     echo ">> ldd -r clean"
+    echo ">> dynamic dependencies:"
+    ldd "$OUT" | awk '{print "     " $0}'
 fi
 
 echo ">> done: $OUT"
