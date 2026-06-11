@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'com.manticore-projects.tools'
-version = '0.2.0'
+version = '0.2.1'
 description = 'Minimal Java FFM (Panama) wrapper over Graphviz libgvc for SVG/PNG/PDF rendering'
 
 java {

@@ -67,8 +67,8 @@ public final class Graphviz implements AutoCloseable {
     private static final boolean NATIVE_PDF =
             Boolean.getBoolean("graphviz.pdf.native");
 
-    /** Oversampling factor for the jSVG raster path (1.0 = SVG's intrinsic px size). */
-    private volatile double rasterScale = 2.0d;
+    /** Oversampling factor for the jSVG raster path (1.0 = SVG's intrinsic px size ≈ 72 dpi). */
+    private volatile double rasterScale = 3.0d;
 
     // gvContextPlugins(builtins, 0) is used when the bundled static library is
     // present — lt_preloaded_symbols is its statically-linked plugin table, and
@@ -130,14 +130,28 @@ public final class Graphviz implements AutoCloseable {
     /**
      * Sets the oversampling factor used when a raster format (png/jpg/...) is
      * produced via the jSVG path: the SVG's intrinsic pixel size is multiplied
-     * by {@code scale} (2.0 ≈ a 144-dpi look; 1.0 = native size). No effect when
-     * {@code -Dgraphviz.raster.native=true} or for vector formats.
+     * by {@code scale} (default 3.0). Graphviz SVG is authored at 72 dpi, so the
+     * effective output resolution is {@code 72 * scale} dpi. No effect when
+     * {@code -Dgraphviz.raster.native=true} or for vector formats. See also
+     * {@link #setRasterDpi(double)}.
+     *
+     * <p>Note the image is {@code scale}² in pixels/memory; very large graphs at
+     * a high scale produce large {@link java.awt.image.BufferedImage}s.
      */
     public void setRasterScale(double scale) {
         if (scale <= 0) {
             throw new IllegalArgumentException("scale must be > 0, was " + scale);
         }
         this.rasterScale = scale;
+    }
+
+    /**
+     * Convenience for {@link #setRasterScale(double)} expressed as a target
+     * resolution: sets {@code scale = dpi / 72}. e.g. {@code setRasterDpi(300)}
+     * for print-quality PNG, {@code 150}–{@code 200} for crisp on-screen output.
+     */
+    public void setRasterDpi(double dpi) {
+        setRasterScale(dpi / 72.0d);
     }
 
     /** Render DOT text to the given format using the default {@code dot} engine. */

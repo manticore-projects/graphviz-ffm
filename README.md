@@ -64,7 +64,7 @@ Gradle:
 
 ```groovy
 dependencies {
-    implementation 'com.manticore-projects.tools:graphviz-ffm:0.2.0'
+    implementation 'com.manticore-projects.tools:graphviz-ffm:0.2.1'
 }
 ```
 
@@ -74,7 +74,7 @@ Maven:
 <dependency>
     <groupId>com.manticore-projects.tools</groupId>
     <artifactId>graphviz-ffm</artifactId>
-    <version>0.2.0</version>
+    <version>0.2.1</version>
 </dependency>
 ```
 
