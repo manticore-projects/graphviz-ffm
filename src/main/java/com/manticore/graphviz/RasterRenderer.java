@@ -4,210 +4,142 @@ import com.github.weisj.jsvg.SVGDocument;
 import com.github.weisj.jsvg.parser.LoaderContext;
 import com.github.weisj.jsvg.parser.SVGLoader;
 
-import javax.swing.JComponent;
-import javax.swing.JViewport;
-import javax.swing.Scrollable;
-import javax.swing.SwingConstants;
-import javax.swing.SwingUtilities;
-import java.awt.Color;
-import java.awt.Component;
-import java.awt.Dimension;
-import java.awt.Graphics;
 import java.awt.Graphics2D;
-import java.awt.Point;
-import java.awt.Rectangle;
 import java.awt.RenderingHints;
-import java.awt.event.MouseAdapter;
-import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 
+import javax.imageio.ImageIO;
+
 /**
- * A Swing component that renders Graphviz SVG as <b>vector</b> via
- * <a href="https://github.com/weisJ/jsvg">jSVG</a> — crisp at any zoom, with no
- * rasterization and no large {@code BufferedImage}. Use this instead of
- * displaying a PNG when you want a zoomable/pannable viewer: a scaled bitmap is
- * always soft, a re-rendered vector never is.
+ * Rasterizes Graphviz SVG output to a {@link BufferedImage} or PNG entirely in
+ * the JVM, using <a href="https://github.com/weisJ/jsvg">jSVG</a>.
  *
- * <p>Supports zoom (buttons or Ctrl+wheel), pan (drag), fit-to-window and
- * 100%/center. Drop it into a {@code JScrollPane}:
- * <pre>{@code
- * SvgCanvas canvas = new SvgCanvas();
- * canvas.setSvg(gv.render(graph, "svg"));   // raw SVG bytes — do NOT rasterize
- * JScrollPane scroll = new JScrollPane(canvas);
- * // toolbar: zoomIn()/zoomOut()/fitToWindow()/zoomTo100()/center()
- * }</pre>
+ * <p>This is the lightweight alternative to a Cairo/Pango native build: render
+ * {@code svg} from a {@link Graphviz} context (which needs no external native
+ * libraries) and turn it into pixels here. It keeps the bundled
+ * {@code libgraphvizjni} free of the GLib/Cairo/Pango/HarfBuzz/fontconfig chain.
  *
- * <p>Requires the optional {@code com.github.weisj:jsvg} dependency at runtime.
+ * <p><b>Optional dependency.</b> jSVG is declared {@code compileOnly}, so it is
+ * <i>not</i> pulled in transitively. To use this class, add it yourself:
+ * <pre>{@code  implementation 'com.github.weisj:jsvg:2.0.1' }</pre>
+ * If jSVG is absent at runtime, the first use of this class throws
+ * {@link NoClassDefFoundError}. The rest of the library does not reference it.
+ *
+ * <p><b>Fonts.</b> Without the Pango plugin Graphviz lays out text using
+ * built-in metric estimates (Times/Helvetica/Courier families) and jSVG renders
+ * with AWT fonts, so exotic fonts may shift glyph positions slightly. For
+ * typical diagrams this is not noticeable; install the diagram's font for best
+ * fidelity.
+ *
+ * <p>Instances are not created; all methods are static. A new jSVG
+ * {@link SVGLoader} is used per call (it is not thread-safe and cheap to make).
  */
-public class SvgCanvas extends JComponent implements Scrollable {
+public final class RasterRenderer {
 
-    private SVGDocument document;
-    private double intrinsicW = 1d;
-    private double intrinsicH = 1d;
-    private double zoom = 1d;
-    private Point dragAnchor;
+    private RasterRenderer() {}
 
-    public SvgCanvas() {
-        setOpaque(true);
-        setBackground(Color.WHITE);
-
-        MouseAdapter mouse = new MouseAdapter() {
-            @Override public void mousePressed(MouseEvent e) {
-                dragAnchor = e.getPoint();
-            }
-            @Override public void mouseDragged(MouseEvent e) {
-                JViewport vp = viewport();
-                if (vp == null || dragAnchor == null) {
-                    return;
-                }
-                Rectangle view = vp.getViewRect();
-                view.x += dragAnchor.x - e.getX();
-                view.y += dragAnchor.y - e.getY();
-                scrollRectToVisible(view);
-            }
-        };
-        addMouseListener(mouse);
-        addMouseMotionListener(mouse);
-        addMouseWheelListener(e -> {
-            if (e.isControlDown()) {
-                zoomBy(e.getWheelRotation() < 0 ? 1.1d : 1d / 1.1d);
-            } else if (getParent() != null) {
-                getParent().dispatchEvent(e); // let the scroll pane scroll
-            }
-        });
+    /**
+     * Rasterizes SVG bytes to an ARGB image, scaled uniformly by {@code scale}
+     * relative to the SVG's intrinsic size (1.0 = native size, 2.0 = 2x, ...).
+     */
+    public static BufferedImage toImage(byte[] svg, double scale) {
+        return rasterize(svg, scale, false);
     }
 
-    /** Sets the SVG to display from raw bytes (as returned by {@code Graphviz.render(g, "svg")}). */
-    public void setSvg(byte[] svg) {
-        SVGLoader loader = new SVGLoader();
-        try (InputStream in = new ByteArrayInputStream(RasterRenderer.relaxTextLayout(svg))) {
-            this.document = loader.load(in, null, LoaderContext.createDefault());
-        } catch (IOException e) {
-            throw new IllegalStateException("failed to read SVG", e);
-        }
-        if (document != null) {
-            var size = document.size();
-            intrinsicW = Math.max(1d, size.width);
-            intrinsicH = Math.max(1d, size.height);
-        }
-        revalidate();
-        repaint();
+    /** Rasterizes a UTF-8 SVG string. See {@link #toImage(byte[], double)}. */
+    public static BufferedImage toImage(String svg, double scale) {
+        return toImage(svg.getBytes(StandardCharsets.UTF_8), scale);
     }
 
-    /** Sets the SVG to display from a UTF-8 string. */
-    public void setSvg(String svg) {
-        setSvg(svg.getBytes(StandardCharsets.UTF_8));
-    }
-
-    public double getZoom() {
-        return zoom;
-    }
-
-    public void setZoom(double z) {
-        zoom = Math.max(0.05d, Math.min(40d, z));
-        revalidate();
-        repaint();
-    }
-
-    public void zoomBy(double factor) {
-        setZoom(zoom * factor);
-    }
-
-    public void zoomIn() {
-        zoomBy(1.25d);
-    }
-
-    public void zoomOut() {
-        zoomBy(1d / 1.25d);
-    }
-
-    public void zoomTo100() {
-        setZoom(1d);
-    }
-
-    /** Scales so the whole graph fits the current viewport. */
-    public void fitToWindow() {
-        Dimension extent = viewportExtent();
-        if (extent.width <= 0 || extent.height <= 0) {
-            return;
-        }
-        double s = Math.min(extent.width / intrinsicW, extent.height / intrinsicH);
-        if (s > 0) {
-            setZoom(s);
-        }
-    }
-
-    /** Centers the (scrolled) content in the viewport. */
-    public void center() {
-        JViewport vp = viewport();
-        if (vp == null) {
-            return;
-        }
-        Dimension view = getPreferredSize();
-        Dimension extent = vp.getExtentSize();
-        int x = Math.max(0, (view.width - extent.width) / 2);
-        int y = Math.max(0, (view.height - extent.height) / 2);
-        vp.setViewPosition(new Point(x, y));
-    }
-
-    @Override
-    public Dimension getPreferredSize() {
-        return new Dimension((int) Math.ceil(intrinsicW * zoom), (int) Math.ceil(intrinsicH * zoom));
-    }
-
-    @Override
-    protected void paintComponent(Graphics g) {
-        Graphics2D g2 = (Graphics2D) g.create();
+    /**
+     * Rasterizes SVG bytes and encodes the result with the {@link ImageIO}
+     * writer for {@code format} (e.g. {@code "png"}, {@code "jpg"}, {@code "gif"},
+     * {@code "bmp"}). Opaque formats (jpg/jpeg/bmp) are flattened onto a white
+     * background since they cannot store transparency.
+     */
+    public static byte[] toRaster(byte[] svg, String format, double scale) {
+        String fmt = format.toLowerCase(java.util.Locale.ROOT);
+        boolean opaque = fmt.equals("jpg") || fmt.equals("jpeg") || fmt.equals("bmp");
+        BufferedImage img = rasterize(svg, scale, opaque);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(64 * 1024);
         try {
-            g2.setColor(getBackground());
-            g2.fillRect(0, 0, getWidth(), getHeight());
-            if (document == null) {
-                return;
+            if (!ImageIO.write(img, fmt, out)) {
+                throw new Graphviz.GraphvizException("no ImageIO writer registered for format: " + fmt);
             }
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-            g2.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
-            g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
-            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
-            g2.scale(zoom, zoom);
-            document.render(this, g2); // vector — sharp at any zoom
-        } finally {
-            g2.dispose();
+        } catch (IOException e) {
+            throw new Graphviz.GraphvizException("failed to encode " + fmt, e);
         }
+        return out.toByteArray();
     }
 
-    private JViewport viewport() {
-        Component c = SwingUtilities.getAncestorOfClass(JViewport.class, this);
-        return (c instanceof JViewport) ? (JViewport) c : null;
+    /** Rasterizes SVG bytes and encodes the result as a PNG. */
+    public static byte[] toPng(byte[] svg, double scale) {
+        return toRaster(svg, "png", scale);
     }
 
-    private Dimension viewportExtent() {
-        JViewport vp = viewport();
-        return vp != null ? vp.getExtentSize() : getSize();
+    private static BufferedImage rasterize(byte[] svg, double scale, boolean opaque) {
+        if (scale <= 0) {
+            throw new IllegalArgumentException("scale must be > 0, was " + scale);
+        }
+        SVGDocument doc = parse(svg);
+        var size = doc.size(); // jSVG FloatSize: public float width/height
+        int w = Math.max(1, (int) Math.ceil(size.width * scale));
+        int h = Math.max(1, (int) Math.ceil(size.height * scale));
+
+        int type = opaque ? BufferedImage.TYPE_INT_RGB : BufferedImage.TYPE_INT_ARGB;
+        BufferedImage img = new BufferedImage(w, h, type);
+        Graphics2D g = img.createGraphics();
+        try {
+            if (opaque) {
+                g.setColor(java.awt.Color.WHITE);
+                g.fillRect(0, 0, w, h);
+            }
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+            g.scale(scale, scale);
+            doc.render(null, g); // draws at intrinsic size; the transform applies the scale
+        } finally {
+            g.dispose();
+        }
+        return img;
     }
 
-    // ---- Scrollable -----------------------------------------------------
-
-    @Override public Dimension getPreferredScrollableViewportSize() {
-        return getPreferredSize();
+    private static SVGDocument parse(byte[] svg) {
+        SVGLoader loader = new SVGLoader();
+        SVGDocument doc;
+        try (InputStream in = new ByteArrayInputStream(relaxTextLayout(svg))) {
+            doc = loader.load(in, null, LoaderContext.createDefault());
+        } catch (IOException e) {
+            throw new Graphviz.GraphvizException("failed to read SVG for rasterization", e);
+        }
+        if (doc == null) {
+            throw new Graphviz.GraphvizException("jSVG could not parse the SVG document");
+        }
+        return doc;
     }
 
-    @Override public int getScrollableUnitIncrement(Rectangle visible, int orientation, int direction) {
-        return 16;
-    }
-
-    @Override public int getScrollableBlockIncrement(Rectangle visible, int orientation, int direction) {
-        return orientation == SwingConstants.HORIZONTAL ? visible.width : visible.height;
-    }
-
-    @Override public boolean getScrollableTracksViewportWidth() {
-        return false;
-    }
-
-    @Override public boolean getScrollableTracksViewportHeight() {
-        return false;
+    /**
+     * Strips {@code textLength}/{@code lengthAdjust} attributes from Graphviz SVG
+     * {@code <text>} elements. Without the Pango plugin, Graphviz sizes text from
+     * built-in metric estimates and writes those widths as {@code textLength};
+     * a renderer using real font metrics (jSVG, Batik) then stretches the glyphs
+     * to that width, so labels look too wide. Removing the attributes lets the
+     * text render at its natural width. Safe (no-op) if the attributes are absent.
+     * Useful for the FOP/Batik export path too.
+     */
+    public static byte[] relaxTextLayout(byte[] svg) {
+        String s = new String(svg, StandardCharsets.UTF_8);
+        String out = s.replaceAll("\\s+textLength=\"[^\"]*\"", "")
+                      .replaceAll("\\s+lengthAdjust=\"[^\"]*\"", "");
+        return out.equals(s) ? svg : out.getBytes(StandardCharsets.UTF_8);
     }
 }

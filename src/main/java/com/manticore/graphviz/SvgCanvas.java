@@ -83,7 +83,7 @@ public class SvgCanvas extends JComponent implements Scrollable {
     /** Sets the SVG to display from raw bytes (as returned by {@code Graphviz.render(g, "svg")}). */
     public void setSvg(byte[] svg) {
         SVGLoader loader = new SVGLoader();
-        try (InputStream in = new ByteArrayInputStream(svg)) {
+        try (InputStream in = new ByteArrayInputStream(RasterRenderer.relaxTextLayout(svg))) {
             this.document = loader.load(in, null, LoaderContext.createDefault());
         } catch (IOException e) {
             throw new IllegalStateException("failed to read SVG", e);
