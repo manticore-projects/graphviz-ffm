@@ -48,6 +48,8 @@ set -euo pipefail
 
 GRAPHVIZ_VERSION="${GRAPHVIZ_VERSION:-12.2.1}"
 WITH_PANGO="${WITH_PANGO:-0}"
+TARGET_GLIBC="${TARGET_GLIBC:-2.27}"
+POLYFILL_GLIBC="${POLYFILL_GLIBC:-/usr/bin/polyfill-glibc}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$HERE/.." && pwd)"
 
