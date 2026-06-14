@@ -32,6 +32,14 @@
 # Usage:
 #   GRAPHVIZ_VERSION=12.2.1 ./native/build-libgraphvizjni.sh           # SVG-only (lean)
 #   WITH_PANGO=1 GRAPHVIZ_VERSION=12.2.1 ./native/build-libgraphvizjni.sh   # + png/pdf
+#   TARGET_GLIBC=2.17 ./native/build-libgraphvizjni.sh                 # run on old glibc
+#   STRIP=0 ./native/build-libgraphvizjni.sh                           # keep symbols (debug)
+#
+# PORTABILITY: glibc is forward-incompatible, so a .so built on a modern host
+# (Arch/Ubuntu) fails on an older target with "GLIBC_2.xx not found" plus missing
+# __isoc23_* / strlcpy symbols. Set TARGET_GLIBC=<oldest glibc you must support>
+# and the build post-processes the .so with polyfill-glibc so it loads there,
+# while you keep building on your modern host (see the polyfill step at the end).
 #
 # NOTE: configure results are cached (config.status). After changing WITH_PANGO
 # you must wipe the build dir:  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/graphviz-ffm/build"
@@ -122,10 +130,57 @@ if [ "$WITH_PANGO" = "1" ]; then
   EXTERNAL_LIBS="$(pkg-config --static --libs pangocairo cairo pango fontconfig freetype2 harfbuzz libpng zlib)"
 fi
 
+# Export ONLY the symbols FFM resolves by name (dlsym); hide everything else.
+# Shrinks .dynsym, speeds dlopen, and keeps Graphviz internals private. Internal
+# cross-references between the static archives are resolved at link time and the
+# plugin *_LTX_library structs are reached via the lt_preloaded_symbols pointer
+# table, so none of those need to be exported. GNU ld only; skipped on macOS.
+VERSION_FLAG=""
+if [ "$OS" = linux ]; then
+  VERSION_SCRIPT="$WORK/libgraphvizjni.map"
+  cat > "$VERSION_SCRIPT" <<'MAP'
+{
+  global:
+    /* gvc API */
+    gvContext;
+    gvContextPlugins;
+    gvFreeContext;
+    gvLayout;
+    gvFreeLayout;
+    gvRenderData;
+    gvFreeRenderData;
+    /* cgraph API */
+    agmemread;
+    agclose;
+    agopen;
+    agnode;
+    agedge;
+    agsubg;
+    agattr;
+    agattr_text;
+    agset;
+    agsafeset;
+    agsafeset_text;
+    agsafeset_html;
+    agstrdup_html;
+    /* cgraph graph descriptors (passed by value) */
+    Agdirected;
+    Agundirected;
+    Agstrictdirected;
+    Agstrictundirected;
+    /* statically registered plugin table */
+    lt_preloaded_symbols;
+  local:
+    *;
+};
+MAP
+  VERSION_FLAG="-Wl,--version-script=$VERSION_SCRIPT"
+fi
+
 echo ">> linking $OUT"
 # -Wl,--no-undefined: unresolved symbols become a link error, not a .so that
 # dies at dlopen.  -Wl,--as-needed: drop any DT_NEEDED we don't actually call.
-cc -shared -fPIC -Wl,--no-undefined -Wl,--as-needed -o "$OUT" \
+cc -shared -fPIC -Wl,--no-undefined -Wl,--as-needed $VERSION_FLAG -o "$OUT" \
   "$WORK/gv_builtins.o" \
   -Wl,--whole-archive "${PLUGIN_ARCHIVES[@]}" -Wl,--no-whole-archive \
   -Wl,--start-group \
@@ -153,6 +208,53 @@ if [ "$OS" = linux ] && command -v ldd >/dev/null 2>&1; then
     echo ">> ldd -r clean"
     echo ">> dynamic dependencies:"
     ldd "$OUT" | awk '{print "     " $0}'
+fi
+
+# --- optional: strip symbols to shrink the bundled .so ----------------------
+# Safe for FFM: gvContext/agopen/... are resolved by dlopen/dlsym via the
+# DYNAMIC symbol table (.dynsym), which strip keeps; only the non-allocated
+# .symtab and any debug info are removed (and polyfill-glibc still reads
+# .dynsym fine). Set STRIP=0 to keep symbols for readable native backtraces.
+if [ "${STRIP:-1}" != "0" ] && command -v strip >/dev/null 2>&1; then
+    before=$(wc -c < "$OUT")
+    if [ "$OS" = darwin ]; then strip -x "$OUT"; else strip --strip-unneeded "$OUT"; fi
+    after=$(wc -c < "$OUT")
+    echo ">> stripped: $before -> $after bytes"
+fi
+
+# --- optional: lower the glibc requirement with polyfill-glibc --------------
+# glibc is forward-incompatible: built on a modern host, the .so references
+# symbol versions (GLIBC_2.38, __isoc23_sscanf/strtol, strlcpy, ...) absent on
+# older targets, so it fails to load there. polyfill-glibc
+# (https://github.com/corsix/polyfill-glibc, MIT, x86_64/aarch64) rewrites the
+# ELF in place to require only an older glibc, statically linking polyfills for
+# the newer libc functions. Opt in with TARGET_GLIBC; keep building on Arch.
+#
+# Provide the tool on PATH or via POLYFILL_GLIBC=/path/to/polyfill-glibc.
+# Build it once (needs git, a C11 compiler, ninja):
+#   git clone https://github.com/corsix/polyfill-glibc.git
+#   (cd polyfill-glibc && ninja polyfill-glibc)
+#   export POLYFILL_GLIBC="$PWD/polyfill-glibc/polyfill-glibc"
+if [ "$OS" = linux ] && [ -n "${TARGET_GLIBC:-}" ]; then
+    POLY="${POLYFILL_GLIBC:-polyfill-glibc}"
+    if ! command -v "$POLY" >/dev/null 2>&1 && [ ! -x "$POLY" ]; then
+        echo "ERROR: TARGET_GLIBC=$TARGET_GLIBC set, but '$POLY' was not found." >&2
+        echo "       Build it once, then put it on PATH or set POLYFILL_GLIBC:" >&2
+        echo "         git clone https://github.com/corsix/polyfill-glibc.git" >&2
+        echo "         (cd polyfill-glibc && ninja polyfill-glibc)" >&2
+        echo "         export POLYFILL_GLIBC=\"\$PWD/polyfill-glibc/polyfill-glibc\"" >&2
+        rm -f "$OUT"; exit 1
+    fi
+
+    highest_glibc() {
+        objdump -T "$1" 2>/dev/null \
+            | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -uV | tail -n1
+    }
+
+    echo ">> glibc requirement before polyfill: $(highest_glibc "$OUT")"
+    echo ">> lowering glibc requirement to $TARGET_GLIBC via $POLY"
+    "$POLY" --target-glibc="$TARGET_GLIBC" "$OUT"
+    echo ">> glibc requirement after polyfill:  $(highest_glibc "$OUT")"
 fi
 
 echo ">> done: $OUT"
