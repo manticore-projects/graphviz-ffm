@@ -145,12 +145,13 @@ public final class RasterRenderer {
     }
 
     // attribute="value" pairs; text content and free-text attributes are left untouched
+    // ("version" also guards the <?xml version="1.0"?> declaration, which must stay "1.0")
     private static final java.util.regex.Pattern ATTRIBUTE =
             java.util.regex.Pattern.compile("(\\s)([\\w:-]+)=\"([^\"]*)\"");
     private static final java.util.regex.Pattern ZERO_FRACTION =
             java.util.regex.Pattern.compile("(\\d)\\.0+(?![0-9])");
     private static final java.util.Set<String> FREE_TEXT_ATTRIBUTES =
-            java.util.Set.of("id", "class", "title", "xlink:title", "href", "xlink:href");
+            java.util.Set.of("version", "id", "class", "title", "xlink:title", "href", "xlink:href");
 
     /**
      * Rewrites numbers with an all-zero fraction ({@code 14.00 -> 14}) inside attribute

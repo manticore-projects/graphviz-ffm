@@ -4,7 +4,8 @@
 # -----------------------
 # Produces a single self-contained shared object, libgraphvizjni.so, that
 # statically links Graphviz (gvc, cgraph, cdt, pathplan, xdot) together with the
-# core + dot layout plugins. The result is dropped into:
+# core + dot layout plugins and the "java" textlayout plugin (gv_builtins.c),
+# which takes font metrics from the JVM via an FFM upcall. The result is dropped into:
 #
 #     src/main/resources/native/<os>-<arch>/libgraphvizjni.so
 #
@@ -110,7 +111,11 @@ make -j"$(nproc 2>/dev/null || echo 4)"
 echo ">> compiling gv_builtins.c (WITH_PANGO=$WITH_PANGO)"
 cp "$HERE/gv_builtins.c" "$WORK/gv_builtins.c"
 PANGO_DEF=""; [ "$WITH_PANGO" = "1" ] && PANGO_DEF="-DWITH_PANGO"
-cc -fPIC -O2 $PANGO_DEF -I"$SRC/lib" -I"$SRC" -c "$WORK/gv_builtins.c" -o "$WORK/gv_builtins.o"
+# the java textlayout plugin needs the same include dirs Graphviz's own plugins use
+cc -fPIC -O2 -std=gnu11 $PANGO_DEF -I"$SRC" -I"$SRC/lib" \
+   -I"$SRC/lib/common" -I"$SRC/lib/gvc" -I"$SRC/lib/cgraph" -I"$SRC/lib/cdt" \
+   -I"$SRC/lib/pathplan" \
+   -c "$WORK/gv_builtins.c" -o "$WORK/gv_builtins.o"
 
 L="$SRC"
 UTIL="$L/lib/util/.libs/libutil_C.a"
@@ -172,6 +177,8 @@ if [ "$OS" = linux ]; then
     Agstrictundirected;
     /* statically registered plugin table */
     lt_preloaded_symbols;
+    /* java textlayout plugin: FFM upcall hook for Java2D font metrics */
+    gvffm_set_text_measure;
   local:
     *;
 };

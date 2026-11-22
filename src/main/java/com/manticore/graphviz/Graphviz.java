@@ -83,6 +83,9 @@ public final class Graphviz implements AutoCloseable {
                                                                         .orElse(null);
     private static final MemorySegment BUILTINS =
             Native.LOOKUP.find("lt_preloaded_symbols").orElse(null);
+    // Wire the bundled "java" textlayout plugin to Java2D font metrics (no-op
+    // against a system libgvc). Must happen before the first gvLayout().
+    private static final boolean JAVA_TEXT_METRICS = TextMetrics.install();
     private static final MethodHandle GV_FREE_CONTEXT =
             Native.downcall("gvFreeContext", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     private static final MethodHandle GV_LAYOUT =

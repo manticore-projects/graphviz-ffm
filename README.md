@@ -23,6 +23,7 @@ present the binding falls back to a system Graphviz install.
 - **Two ways to build a graph** — a fluent DOT-text builder (`DotGraph`) or a native in-memory builder (`NativeGraph`, via cgraph) that skips parsing.
 - **Styling friendly** — full attribute control, clusters, and HTML-like labels.
 - **Self-contained** — bundle one static `.so` in the JAR, or fall back to system Graphviz.
+- **Real font metrics without Pango** — the bundled library measures label text with Java2D (any font the JVM knows), so node sizes match the rendered text.
 - **No *required* runtime dependencies** beyond the JDK — the optional `jsvg` (MIT, ~350 KB, no transitive deps) adds in-JVM PNG rasterization when you want it.
 
 ## Why graphviz-ffm? Comparison with other Java options
@@ -40,7 +41,7 @@ directly through the JDK's Foreign Function & Memory API.
 | Per-render cost | Native function call; reuse one context to amortize setup | JS engine warm-up + Emscripten overhead | Process fork/exec + I/O every time |
 | Output formats | svg/ps/json/xdot natively; png + vector pdf via optional jSVG/PDFBox (pure Java), or a Cairo/Pango build | SVG natively; raster formats by rasterizing the SVG in the JVM | Everything the installed Graphviz supports |
 | Build graph in memory | Yes — `NativeGraph` via cgraph, no DOT parsing | DOT / model only | DOT text only |
-| `java.awt` required | No (headless / server-friendly) | Yes (so it does not run on Android) | No |
+| `java.awt` required | `java.desktop` for Java2D font metrics; headless is fine, no display needed | Yes (so it does not run on Android) | No |
 | JDK | 22+ (FFM) | 8+ | 8+ |
 
 ### Advantages
@@ -64,7 +65,7 @@ Gradle:
 
 ```groovy
 dependencies {
-    implementation 'com.manticore-projects.tools:graphviz-ffm:0.2.3'
+    implementation 'com.manticore-projects.tools:graphviz-ffm:0.4.0'
 }
 ```
 
@@ -74,7 +75,7 @@ Maven:
 <dependency>
     <groupId>com.manticore-projects.tools</groupId>
     <artifactId>graphviz-ffm</artifactId>
-    <version>0.2.3</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
@@ -179,7 +180,7 @@ try (Graphviz gv = new Graphviz()) {
 
 You can also rasterize an SVG yourself via `RasterRenderer.toImage(svg, scale)` /
 `toRaster(svg, "png", scale)`, e.g. to get a `BufferedImage` for Swing. Tune the
-oversampling with `gv.setRasterScale(2.0)` (the default). If you skip raster
+oversampling with `gv.setRasterScale(2.0)` (default `3.0`, i.e. 216 dpi). If you skip raster
 formats entirely, nothing references jSVG and the library stays dependency-free.
 
 Notes: vector/text formats (`svg`, `ps`, `dot`, `json`, `xdot`, ...) always go
@@ -196,8 +197,48 @@ PDF text from the fallback is drawn as vector shapes (crisp but not selectable);
 for selectable text and embedded fonts, build the native Cairo/Pango plugin —
 `renderPdf` uses it automatically when present. Set `-Dgraphviz.raster.native=true`
 or `-Dgraphviz.pdf.native=true` to force the native renderer for png or pdf when
-you have built one. For best text fidelity install the diagram's font — without
-Pango, Graphviz sizes text from built-in metric estimates.
+you have built one.
+
+> **jSVG and Graphviz numbers.** Recent jSVG releases fail to parse numbers with
+> an all-zero fraction (`font-size="14.00"`, which Graphviz writes on every
+> label) and return no document. graphviz-ffm rewrites such values before
+> handing the SVG to jSVG (`RasterRenderer.relaxTextLayout`), so `SvgCanvas`,
+> PNG and PDF are unaffected. If you feed Graphviz SVG to jSVG yourself, pass it
+> through `relaxTextLayout(...)` first.
+
+## Fonts and text metrics
+
+Without a text-layout plugin, Graphviz sizes labels from a tiny built-in metrics
+table (Times, Helvetica, Courier, ...) and falls back to Times for everything
+else (`Warning: no hard-coded metrics for 'Roboto'`), so boxes don't fit the
+rendered text.
+
+The bundled `libgraphvizjni` instead contains a small `java` text-layout plugin
+(`native/gv_builtins.c`) that asks the JVM for each label's width through an FFM
+upcall. `TextMetrics` measures it with Java2D — the same font engine jSVG draws
+with — so layout and rendering agree, with no Pango, fontconfig or FreeType in
+the native library. It is wired up automatically when `Graphviz` is first used;
+against a system `libgvc` it is inert and Graphviz uses its own text layout.
+
+- Any font the JVM can resolve works. Graphviz' PostScript defaults
+  (`Times-Roman`, `Helvetica-Bold`, `Courier`, ...) map to Java's logical
+  `Serif` / `SansSerif` / `Monospaced` fonts, matching how the SVG renders them.
+- Fonts that aren't installed on the host (e.g. Roboto on a minimal server) must
+  be registered before rendering, otherwise both measuring and drawing fall back
+  to Java's `Dialog` font (logged once per font):
+
+```java
+try (InputStream in = MyApp.class.getResourceAsStream("/fonts/Roboto-Regular.ttf")) {
+    TextMetrics.registerFont(in);   // also registers with GraphicsEnvironment, so jSVG uses it
+}
+TextMetrics.registerFont("Corporate", someFont);   // extra alias for a Graphviz fontname
+```
+
+- Vertical metrics (line height, baseline) intentionally stay those of Graphviz'
+  own estimator, so text placement in the SVG is unchanged; only widths come from
+  Java2D.
+- In a `WITH_PANGO=1` build the `java` plugin still takes precedence (the SVG is
+  rendered in the JVM, so JVM metrics are the ones that must match).
 
 ## How the native library is resolved
 
@@ -222,8 +263,8 @@ GRAPHVIZ_VERSION=12.2.1 ./gradlew buildNativeLibrary   # or run native/build-lib
 ```
 
 `buildNativeLibrary` statically links gvc/cgraph/cdt/pathplan/xdot, the `core`
-and `dot_layout` plugins (registered via `native/gv_builtins.c`) and libltdl into
-one `libgraphvizjni.so`. By default it builds **SVG-only**: the result links
+and `dot_layout` plugins, the `java` text-layout plugin (all registered via
+`native/gv_builtins.c`) and libltdl into one `libgraphvizjni.so`. By default it builds **SVG-only**: the result links
 against just libc, libm, libz (compressed SVG) and libexpat (Graphviz's
 HTML-label lexer) — all tiny and present on essentially every Linux, so it loads
 on a minimal box (`apk add expat zlib` on an ultra-minimal target). Pass
