@@ -140,6 +140,37 @@ public final class RasterRenderer {
         String s = new String(svg, StandardCharsets.UTF_8);
         String out = s.replaceAll("\\s+textLength=\"[^\"]*\"", "")
                       .replaceAll("\\s+lengthAdjust=\"[^\"]*\"", "");
+        out = stripZeroFractions(out);
         return out.equals(s) ? svg : out.getBytes(StandardCharsets.UTF_8);
+    }
+
+    // attribute="value" pairs; text content and free-text attributes are left untouched
+    private static final java.util.regex.Pattern ATTRIBUTE =
+            java.util.regex.Pattern.compile("(\\s)([\\w:-]+)=\"([^\"]*)\"");
+    private static final java.util.regex.Pattern ZERO_FRACTION =
+            java.util.regex.Pattern.compile("(\\d)\\.0+(?![0-9])");
+    private static final java.util.Set<String> FREE_TEXT_ATTRIBUTES =
+            java.util.Set.of("id", "class", "title", "xlink:title", "href", "xlink:href");
+
+    /**
+     * Rewrites numbers with an all-zero fraction ({@code 14.00 -> 14}) inside attribute
+     * values. Works around a jSVG CSS-lexer bug: {@code convertStringToNumber()} strips
+     * leading zeros from the fraction and then calls {@code Long.parseUnsignedLong("")},
+     * so every Graphviz {@code font-size="14.00"} fails the whole document with a
+     * {@code NumberFormatException}.
+     */
+    static String stripZeroFractions(String svg) {
+        java.util.regex.Matcher m = ATTRIBUTE.matcher(svg);
+        StringBuilder sb = new StringBuilder(svg.length());
+        while (m.find()) {
+            String value = m.group(3);
+            if (!FREE_TEXT_ATTRIBUTES.contains(m.group(2))) {
+                value = ZERO_FRACTION.matcher(value).replaceAll("$1");
+            }
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(
+                    m.group(1) + m.group(2) + "=\"" + value + "\""));
+        }
+        m.appendTail(sb);
+        return sb.toString();
     }
 }
