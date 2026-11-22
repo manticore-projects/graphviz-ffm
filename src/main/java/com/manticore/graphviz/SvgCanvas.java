@@ -88,13 +88,33 @@ public class SvgCanvas extends JComponent implements Scrollable {
         } catch (IOException e) {
             throw new IllegalStateException("failed to read SVG", e);
         }
-        if (document != null) {
-            var size = document.size();
-            intrinsicW = Math.max(1d, size.width);
-            intrinsicH = Math.max(1d, size.height);
+        if (document == null) {
+            // jSVG swallows the parser exception and just logs "Could not load SVG";
+            // re-parse strictly so the real cause (line/column) reaches the caller.
+            throw new IllegalStateException("jSVG could not parse the SVG: " + diagnose(svg));
         }
+        var size = document.size();
+        intrinsicW = Math.max(1d, size.width);
+        intrinsicH = Math.max(1d, size.height);
         revalidate();
         repaint();
+    }
+
+    private static String diagnose(byte[] svg) {
+        try {
+            javax.xml.parsers.DocumentBuilderFactory f = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+            f.setNamespaceAware(true);
+            f.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            f.newDocumentBuilder().parse(new ByteArrayInputStream(svg));
+            return "XML is well-formed; jSVG rejected it for another reason (check jSVG version / log formatter)";
+        } catch (org.xml.sax.SAXParseException e) {
+            String[] lines = new String(svg, StandardCharsets.UTF_8).split("\\R", -1);
+            int ln = e.getLineNumber();
+            String ctx = ln > 0 && ln <= lines.length ? lines[ln - 1].strip() : "?";
+            return e.getMessage() + " at line " + ln + ", column " + e.getColumnNumber() + ": " + ctx;
+        } catch (Exception e) {
+            return e.toString();
+        }
     }
 
     /** Sets the SVG to display from a UTF-8 string. */
